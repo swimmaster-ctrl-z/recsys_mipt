@@ -1,4 +1,3 @@
-"""Fit pair attractiveness and personal boosting on separate interaction splits."""
 from dataclasses import dataclass
 
 import numpy as np
@@ -50,7 +49,7 @@ class Pool:
 
 
 def user_pool(lists, rel, attr, mask, known, seeds, limit):
-    """Deduplicate by ID, cap with raw RRF, then aggregate the surviving pair evidence."""
+    """Объединяет совпадения опор и оставляет limit кандидатов по исходному баллу."""
     ids = lists.items[seeds]
     seen = np.zeros(len(lists.items), bool)
     seen[list(known)] = True

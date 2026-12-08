@@ -1,4 +1,3 @@
-"""Item graph, content retrieval and weakly supervised pair relevance."""
 from dataclasses import dataclass
 import re
 
@@ -12,7 +11,6 @@ from sklearn.preprocessing import normalize
 
 
 def top_indices(scores, count):
-    # Stable ties follow the catalog index, which is itself deterministic.
     return np.argsort(-scores, axis=1, kind='stable')[:, :count]
 
 
@@ -69,7 +67,7 @@ def build_lists(users, meta, seed, per_source=55, degree=35, alpha=.7, steps=4):
                             max_features=50000, sublinear_tf=True, dtype=np.float32)
     char = chars.fit_transform(meta['text'])
     svd = TruncatedSVD(n_components=min(80, size-1, words.shape[1]-1), random_state=seed)
-    # Accelerate on macOS may set floating-point flags for finite BLAS results.
+    # На macOS BLAS иногда выставляет флаги переполнения даже для конечных результатов.
     with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
         embedding = normalize(svd.fit_transform(words))
     if not np.isfinite(embedding).all():
@@ -104,7 +102,6 @@ def build_lists(users, meta, seed, per_source=55, degree=35, alpha=.7, steps=4):
             candidates = np.union1d(g, t)
             if not len(candidates):
                 continue
-            # Reciprocal rank fusion gives the two retrieval sources equal weight.
             fusion = np.zeros(size)
             for neighbors in (g, t):
                 fusion[neighbors] += 1 / (20 + np.arange(1, len(neighbors) + 1))
@@ -127,8 +124,7 @@ def build_lists(users, meta, seed, per_source=55, degree=35, alpha=.7, steps=4):
 
 
 def fit_relevance(lists, seed, threshold=.45):
-    # Assign unordered pairs to the fold of their two endpoints. The audit uses
-    # only held-out endpoints; even a reversed audit edge cannot be in train.
+    # Разбиение по статьям исключает попадание обратной пары из проверки в обучение.
     rng = np.random.default_rng(seed)
     held = rng.random(len(lists.items)) < .25
     train = lists.valid & ~held[:, None] & ~held[lists.items]

@@ -1,4 +1,3 @@
-"""Reading the original Dzen archive and making per-user holdouts."""
 import csv
 import gzip
 import hashlib
@@ -44,7 +43,7 @@ def user_seed(uid, seed):
 
 
 def ratings(text):
-    # The source contains Python dictionaries with quoted integer IDs.
+    # В CSV числовые ID записаны в одинарных кавычках.
     values = json.loads(text.replace("'", '"'))
     if any(v not in (0, 1) for v in values.values()):
         raise ValueError('Неизвестная оценка')
@@ -57,7 +56,6 @@ def inventory(row_name, users, items, train_n, test_n):
 
 
 def read_sample(directory, n_users, seed=SEED):
-    """Hash reservoir selected exclusively from train. Test is opaque to selection."""
     unpack(directory)
     heap = []
     objects = set()
@@ -66,7 +64,6 @@ def read_sample(directory, n_users, seed=SEED):
         for row in csv.DictReader(file):
             uid = row['userId']
             train = ratings(row['trainRatings'])
-            # Full-data counts are descriptive only. No test-derived feature is returned.
             test = ratings(row['testRatings'])
             n_all += 1
             objects.update(train)
@@ -146,7 +143,6 @@ def rating_frame(users):
 
 
 def load_meta(directory, shortlist):
-    """Keep title and a bounded article lead for history-selected item IDs."""
     wanted = set(shortlist)
     records = {}
     with gzip.open(Path(directory) / 'item_meta.gz', 'rt', encoding='utf-8') as file:

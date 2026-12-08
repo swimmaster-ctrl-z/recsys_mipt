@@ -1,4 +1,3 @@
-"""Validation diagnostics and macro-averaged top-k metrics."""
 from collections import Counter
 
 import numpy as np
@@ -64,12 +63,10 @@ def grouped_ndcg(users, lists, rel, attr, kept, anchor_limit, seed):
 
 
 def evaluate(raw_users, users, lists, rel, attr, kept, model, stage, anchor_limit, limit, seed):
-    """Test labels enter exclusively here, after the recommendation rules are frozen."""
     sums = np.zeros((len(METHODS), 2))
     rec = np.zeros(2)
     counts = Counter()
     popularity = np.lexsort((np.arange(len(lists.items)), -lists.likes))
-    # Batch personal-model inference over the whole cohort for efficiency.
     pending = []
 
     def flush():
@@ -135,7 +132,6 @@ def evaluate(raw_users, users, lists, rel, attr, kept, model, stage, anchor_limi
 
 
 def list_example(users, lists, rel, attr, kept, names, anchor_limit, seed):
-    """First validation group with both labels and a changed top position."""
     for user in users:
         seeds = anchors_for(user, user.known('validation'), anchor_limit, seed)
         lookup = labels_for(user.validation, len(lists.items))
@@ -158,7 +154,6 @@ def list_example(users, lists, rel, attr, kept, names, anchor_limit, seed):
 
 
 def choose_filter(users, lists, rel, strict, audit, anchor_limit, limit, seed):
-    """Choose the smallest per-anchor floor retaining 90% of raw validation Recall@M."""
     order = np.argsort(-rel, axis=1, kind='stable')
     rank = np.argsort(order, axis=1)
     floors = [0, 10, 20, 40, 60, 80, 100, lists.items.shape[1]]
@@ -187,7 +182,6 @@ def choose_filter(users, lists, rel, strict, audit, anchor_limit, limit, seed):
             top = top_order(candidates, best, limit)
             totals[j] += len(truth.intersection(top)) / len(truth)
     recall = totals / n
-    # The largest floor is the full raw union, so the constraint is feasible.
     selected = int(np.flatnonzero(recall >= .90 * recall[-1])[0])
     rows = []
     for floor, mask, score in zip(floors, masks, recall):
