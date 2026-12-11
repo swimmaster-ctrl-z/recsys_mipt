@@ -244,7 +244,6 @@ def find_rerank_example(users, lists, rel_score, attr_score, kept, titles, ancho
             by_attr = top_k_ids(grp, attr_score[anc, obs], len(grp))
             if by_rel[0] == by_attr[0]:
                 continue
-            # Берём показательный случай, где на 1-е место поднялся лайк (или поменялся топ)
             if lbl_arr[by_attr[0]] == 1 and lbl_arr[by_rel[0]] == 0:
                 rel_rank = {item: r for r, item in enumerate(by_rel, 1)}
                 rows = [
