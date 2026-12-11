@@ -3,94 +3,164 @@ from collections import Counter
 import numpy as np
 import pandas as pd
 
-from .ranking import anchors_for, labels_for, user_pool
+from .ranking import build_user_pool, labels_array, select_anchors
 
-DISCOUNTS = 1 / np.log2(np.arange(2, 12))
-METHODS = ['Популярность', 'i2i · релевантность до фильтра',
-           'i2i · релевантность после фильтра', 'i2i · аттрактивность', 'i2i · финальный бустинг']
+DISCOUNTS = 1.0 / np.log2(np.arange(2, 12))
+
+METHODS = [
+    'Популярность',
+    'i2i (релевантность до фильтра)',
+    'i2i (релевантность после фильтра)',
+    'i2i (аттрактивность, max)',
+    'i2i (аттрактивность, sum)',
+    'Финальный CatBoostRanker',
+]
 
 
-def top_order(ids, scores, k=10):
-    return ids[np.lexsort((ids, -scores))[:k]]
+def top_k_ids(ids, scores, k=10):
+    if not len(ids):
+        return np.array([], dtype=np.int32)
+    order = np.argsort(-scores, kind='stable')[:k]
+    return ids[order]
 
 
-def metrics(top, truth):
+def ndcg_recall_at_10(top, truth):
+    if not len(top) or not truth:
+        return np.array([0.0, 0.0])
     hits = np.fromiter((i in truth for i in top), dtype=float, count=len(top))
-    ideal = DISCOUNTS[:min(len(truth), 10)].sum()
-    return np.array([hits @ DISCOUNTS[:len(top)] / ideal, hits.sum() / len(truth)])
+    ideal = DISCOUNTS[: min(len(truth), 10)].sum()
+    return np.array([float(hits @ DISCOUNTS[: len(top)] / ideal), float(hits.sum() / len(truth))])
 
 
-def pair_audit(lists, kept, audit):
+def sweep_relevance_thresholds(users, lists, rel_score, audit_mask, thresholds, anchor_limit=40, limit=200):
+    n_items = len(lists.items)
+    val_cases = []
+    for user in users:
+        known = user.known_before('validation')
+        seeds = select_anchors(known, lists.likes, anchor_limit)
+        truth = {k for k, v in user.validation.items() if v == 1 and k not in known}
+        if len(seeds) and truth:
+            val_cases.append((known, seeds, truth))
+
     rows = []
-    for name, mask in [('До фильтра', lists.valid), ('После фильтра', kept)]:
-        check = mask & audit
-        rows.append([name, int(check.sum()), lists.teacher[check].mean() if check.any() else np.nan,
-                     mask.sum(axis=1).mean()])
-    return pd.DataFrame(rows, columns=['Вариант', 'Контрольные пары', 'Доля связанных',
-                                      'Средняя длина списка']).set_index('Вариант')
+    for th in thresholds:
+        mask = lists.valid & (rel_score >= th)
+        aud = mask & audit_mask
+        share_rel = float(lists.teacher[aud].mean()) if aud.any() else np.nan
+        avg_len = float(mask.sum(axis=1).mean())
+
+        rec_sum = 0.0
+        full10 = 0
+        for known, seeds, truth in val_cases:
+            ids = lists.items[seeds]
+            seen = np.zeros(n_items, bool)
+            seen[list(known.keys())] = True
+            use = mask[seeds] & ~seen[ids]
+            cands, inv = np.unique(ids[use], return_inverse=True)
+            if len(cands):
+                agg = np.bincount(inv, weights=lists.rrf[seeds][use], minlength=len(cands))
+                top = cands[np.argsort(-agg, kind='stable')[:limit]]
+                rec_sum += len(truth.intersection(top)) / len(truth)
+                full10 += int(len(cands) >= 10)
+
+        rows.append(
+            {
+                'Порог': th,
+                'Средняя длина списка': avg_len,
+                'Контрольных пар': int(aud.sum()),
+                'Доля связанных (аудит)': share_rel,
+                f'Recall@{limit} (вал.)': rec_sum / max(1, len(val_cases)),
+                'Доля с >=10 кандидатами': full10 / max(1, len(val_cases)),
+            }
+        )
+    return pd.DataFrame(rows).set_index('Порог')
 
 
-def grouped_ndcg(users, lists, rel, attr, kept, anchor_limit, seed):
-    sums = np.zeros(2)
-    all_groups = observed_groups = groups = total_pairs = mixed = 0
-    mixed_sums = np.zeros(2)
-    for u in users:
-        seeds = anchors_for(u, u.known('validation'), anchor_limit, seed)
-        lookup = labels_for(u.validation, len(lists.items))
-        for anchor in seeds:
-            all_groups += 1
-            ids = lists.items[anchor]
-            labels = lookup[ids]
-            observed = kept[anchor] & (labels >= 0)
-            observed_groups += int(observed.any())
-            truth = set(ids[observed & (labels == 1)])
+def relevance_before_after(sweep_df, threshold, limit=200):
+    rec_col = f'Recall@{limit} (вал.)'
+    sub = sweep_df.loc[[0.0, threshold], ['Контрольных пар', 'Доля связанных (аудит)', 'Средняя длина списка', rec_col]].copy()
+    sub.index = ['До фильтра', 'После фильтра']
+    sub.index.name = 'Вариант'
+    return sub.rename(columns={'Доля связанных (аудит)': 'Доля связанных', rec_col: f'Recall@{limit}'})
+
+
+def grouped_ndcg_validation(users, lists, rel_score, attr_score, kept, anchor_limit=40, seed=42):
+    n_items = len(lists.items)
+    rng = np.random.default_rng(seed)
+
+    sums_all = np.zeros(4)
+    sums_mixed = np.zeros(4)
+    n_total = n_obs = n_like = n_mixed = n_pairs = 0
+
+    for user in users:
+        known = user.known_before('validation')
+        seeds = select_anchors(known, lists.likes, anchor_limit)
+        lbl_arr = labels_array(user.validation, n_items)
+        for anc in seeds:
+            n_total += 1
+            ids = lists.items[anc]
+            lbl = lbl_arr[ids]
+            obs = kept[anc] & (lbl >= 0)
+            if obs.any():
+                n_obs += 1
+            truth = set(ids[obs & (lbl == 1)])
             if not truth:
                 continue
-            groups += 1
-            total_pairs += int(observed.sum())
-            scores = [metrics(top_order(ids[observed], score[anchor, observed]), truth)[0]
-                      for score in (rel, attr)]
-            sums += scores
-            if (labels[observed] == 0).any():
-                mixed += 1
-                mixed_sums += scores
-    table = pd.DataFrame({'Все группы с лайком': sums / max(1, groups),
-                          'Группы с обеими оценками': mixed_sums / mixed if mixed else np.nan},
-                         index=['Релевантность', 'Аттрактивность'])
-    counts = {'Всего групп': all_groups, 'Есть оценка': observed_groups, 'Есть лайк': groups,
-              'Есть обе оценки': mixed, 'Оценённых пар в группах с лайком': total_pairs}
+
+            n_like += 1
+            n_pairs += int(obs.sum())
+            c_obs = ids[obs]
+            orderings = [
+                rng.random(len(c_obs)),
+                rel_score[anc, obs],
+                lists.ctr[c_obs],
+                attr_score[anc, obs],
+            ]
+            scores = np.array([ndcg_recall_at_10(top_k_ids(c_obs, sc, 10), truth)[0] for sc in orderings])
+            sums_all += scores
+            if (lbl[obs] == 0).any():
+                n_mixed += 1
+                sums_mixed += scores
+
+    table = pd.DataFrame(
+        {
+            'Все группы с лайком': sums_all / max(1, n_like),
+            'Группы с оценками 0 и 1': sums_mixed / max(1, n_mixed),
+        },
+        index=['Случайный порядок', 'По релевантности', 'По глобальному CTR', 'По аттрактивности'],
+    )
+    counts = {
+        'Всего групп': n_total,
+        'Групп с оценками': n_obs,
+        'Групп с лайком': n_like,
+        'Смешанных групп (0 и 1)': n_mixed,
+        'Оценённых пар в группах с лайком': n_pairs,
+    }
     return table, counts
 
 
-def evaluate(raw_users, users, lists, rel, attr, kept, model, stage, anchor_limit, limit, seed):
+def evaluate_stage(raw_users, users, lists, rel_score, attr_score, attr_prob, kept, ranker, stage, anchor_limit=40, limit=200):
     sums = np.zeros((len(METHODS), 2))
-    rec = np.zeros(2)
+    recall_m = np.zeros(2)
     counts = Counter()
-    popularity = np.lexsort((np.arange(len(lists.items)), -lists.likes))
-    pending = []
+    pop_order = np.argsort(-lists.likes, kind='stable')
 
-    def flush():
-        nonlocal pending
-        sizes = [len(pool.ids) for pool, truth in pending]
-        if sum(sizes):
-            x = np.concatenate([pool.x for pool, truth in pending])
-            scores = iter(np.split(model.predict_proba(x)[:, 1], np.cumsum(sizes)[:-1]))
-        else:
-            scores = iter([np.array([])] * len(pending))
-        for (pool, truth), values in zip(pending, scores):
-            sums[4] += metrics(top_order(pool.ids, values), truth)
-        pending = []
+    per_user_attr_sum = []
+    per_user_ranker = []
 
-    for raw, user in zip(raw_users, users):
-        known = user.known(stage)
-        seeds = anchors_for(user, known, anchor_limit, seed)
-        target_all = sum(v == 1 for v in getattr(raw, stage).values())
-        target_catalog = {k for k, v in getattr(user, stage).items() if v == 1}
-        truth = target_catalog.difference(known)
+    for raw_u, u in zip(raw_users, users):
+        known = u.known_before(stage)
+        seeds = select_anchors(known, lists.likes, anchor_limit)
+
+        raw_target_likes = sum(v == 1 for v in getattr(raw_u, stage).values())
+        cat_target_likes = {k for k, v in getattr(u, stage).items() if v == 1}
+        truth = cat_target_likes.difference(known)
+
         counts['Пользователи подвыборки'] += 1
-        counts['Исходные целевые пары'] += target_all
-        counts['Цели вне каталога'] += target_all - len(target_catalog)
-        counts['Цели уже в истории'] += len(target_catalog) - len(truth)
+        counts['Исходные целевые лайки'] += raw_target_likes
+        counts['Цели вне каталога'] += raw_target_likes - len(cat_target_likes)
+        counts['Цели уже в истории'] += len(cat_target_likes) - len(truth)
+
         if not len(seeds):
             counts['Исключены пользователи без опоры'] += 1
             counts['Цели пользователей без опоры'] += len(truth)
@@ -98,95 +168,93 @@ def evaluate(raw_users, users, lists, rel, attr, kept, model, stage, anchor_limi
         if not truth:
             counts['Исключены пользователи без допустимой цели'] += 1
             continue
+
         counts['Пользователи в оценке'] += 1
-        counts['Допустимые целевые пары'] += len(truth)
-        pool = user_pool(lists, rel, attr, kept, known, seeds, limit)
-        pre = user_pool(lists, rel, lists.raw, lists.valid, known, seeds, limit)
-        for j, p in enumerate((pre, pool)):
-            rec[j] += len(truth.intersection(p.ids)) / len(truth)
-        counts['Целей вне кандидатов после фильтра'] += len(truth.difference(pool.ids))
+        counts['Допустимые целевые лайки'] += len(truth)
+
+        c_pre, x_pre = build_user_pool(
+            lists, rel_score, attr_score, attr_prob, lists.valid, known, seeds, limit=limit
+        )
+        c_post, x_post = build_user_pool(
+            lists, rel_score, attr_score, attr_prob, kept, known, seeds, limit=limit
+        )
+
+        recall_m[0] += len(truth.intersection(c_pre)) / len(truth)
+        recall_m[1] += len(truth.intersection(c_post)) / len(truth)
+        counts['Целей вне пула после фильтра'] += len(truth.difference(c_post))
+        counts['Получили полный top-10 после фильтра'] += int(len(c_post) >= 10)
+
         pop_top = []
-        for i in popularity:
-            if i not in known:
-                pop_top.append(i)
+        for idx in pop_order:
+            if idx not in known:
+                pop_top.append(idx)
                 if len(pop_top) == 10:
                     break
-        for j, top in enumerate((pop_top, top_order(pre.ids, pre.x[:, 0]),
-                                 top_order(pool.ids, pool.x[:, 0]),
-                                 top_order(pool.ids, pool.x[:, 1]))):
-            sums[j] += metrics(top, truth)
-        counts['Получили полный i2i top-10 после фильтра'] += int(len(pool.ids) >= 10)
-        pending.append((pool, truth))
-        if len(pending) >= 128:
-            flush()
-    if pending:
-        flush()
-    n = counts['Пользователи в оценке']
-    if not n:
-        raise ValueError(f'Нет допустимых пользователей для {stage}')
-    counts['Исключено пользователей всего'] = len(users) - n
-    counts['Исключено целевых пар всего'] = counts['Исходные целевые пары'] - counts['Допустимые целевые пары']
-    table = pd.DataFrame(sums / n, index=METHODS, columns=['NDCG@10', 'Recall@10'])
-    retrieval = pd.Series(rec / n, index=['До фильтра', 'После фильтра'], name=f'Recall@{limit}')
-    return table, retrieval, pd.Series(counts)
+
+        ranker_scores = ranker.predict(x_post) if len(c_post) else np.array([])
+        tops = [
+            pop_top,
+            top_k_ids(c_pre, x_pre[:, 3], 10),       # sum_rel до фильтра
+            top_k_ids(c_post, x_post[:, 3], 10),     # sum_rel после фильтра
+            top_k_ids(c_post, x_post[:, 1], 10),     # max_attr
+            top_k_ids(c_post, x_post[:, 0], 10),     # sum_attr_prob
+            top_k_ids(c_post, ranker_scores, 10),    # CatBoostRanker
+        ]
+
+        for j, top in enumerate(tops):
+            m = ndcg_recall_at_10(top, truth)
+            sums[j] += m
+            if j == 4:
+                per_user_attr_sum.append(m)
+            elif j == 5:
+                per_user_ranker.append(m)
+
+    n_eval = counts['Пользователи в оценке']
+    counts['Исключено пользователей всего'] = len(users) - n_eval
+    counts['Исключено целевых лайков всего'] = counts['Исходные целевые лайки'] - counts['Допустимые целевые лайки']
+
+    table = pd.DataFrame(sums / n_eval, index=METHODS, columns=['NDCG@10', 'Recall@10'])
+    rec_series = pd.Series(recall_m / n_eval, index=['До фильтра', 'После фильтра'], name=f'Recall@{limit}')
+
+    diff = np.array(per_user_ranker) - np.array(per_user_attr_sum)
+    ci95 = 1.96 * diff.std(axis=0) / np.sqrt(len(diff))
+    sig = {
+        'dNDCG@10': float(diff[:, 0].mean()),
+        'ci_ndcg': float(ci95[0]),
+        'dRecall@10': float(diff[:, 1].mean()),
+        'ci_recall': float(ci95[1]),
+    }
+    return table, rec_series, pd.Series(counts), sig
 
 
-def list_example(users, lists, rel, attr, kept, names, anchor_limit, seed):
+def find_rerank_example(users, lists, rel_score, attr_score, kept, titles, anchor_limit=40):
+    """Ищем наглядную смешанную группу валидации, где аттрактивность меняет лидера."""
+    n_items = len(lists.items)
     for user in users:
-        seeds = anchors_for(user, user.known('validation'), anchor_limit, seed)
-        lookup = labels_for(user.validation, len(lists.items))
-        for a in seeds:
-            ids = lists.items[a]
-            observed = kept[a] & (lookup[ids] >= 0)
-            group = ids[observed]
-            if len(group) < 3 or len(set(lookup[group])) != 2:
+        known = user.known_before('validation')
+        seeds = select_anchors(known, lists.likes, anchor_limit)
+        lbl_arr = labels_array(user.validation, n_items)
+        for anc in seeds:
+            ids = lists.items[anc]
+            obs = kept[anc] & (lbl_arr[ids] >= 0)
+            grp = ids[obs]
+            if len(grp) < 4 or len(set(lbl_arr[grp])) != 2:
                 continue
-            by_rel = top_order(group, rel[a, observed], len(group))
-            by_attr = top_order(group, attr[a, observed], len(group))
+            by_rel = top_k_ids(grp, rel_score[anc, obs], len(grp))
+            by_attr = top_k_ids(grp, attr_score[anc, obs], len(grp))
             if by_rel[0] == by_attr[0]:
                 continue
-            positions = {item: rank for rank, item in enumerate(by_rel, 1)}
-            rows = [(str(names[item])[:85], int(lookup[item]), positions[item], rank)
-                    for rank, item in enumerate(by_attr[:10], 1)]
-            return user.uid, names[a], pd.DataFrame(rows, columns=[
-                'Кандидат', 'Оценка', 'Место по релевантности', 'Место по аттрактивности'])
+            # Берём показательный случай, где на 1-е место поднялся лайк (или поменялся топ)
+            if lbl_arr[by_attr[0]] == 1 and lbl_arr[by_rel[0]] == 0:
+                rel_rank = {item: r for r, item in enumerate(by_rel, 1)}
+                rows = [
+                    {
+                        'Кандидат': str(titles[item])[:85],
+                        'Оценка': int(lbl_arr[item]),
+                        'Место по релевантности': rel_rank[item],
+                        'Место по аттрактивности': rank,
+                    }
+                    for rank, item in enumerate(by_attr[:10], 1)
+                ]
+                return user.uid, titles[anc], pd.DataFrame(rows)
     return None
-
-
-def choose_filter(users, lists, rel, strict, audit, anchor_limit, limit, seed):
-    order = np.argsort(-rel, axis=1, kind='stable')
-    rank = np.argsort(order, axis=1)
-    floors = [0, 10, 20, 40, 60, 80, 100, lists.items.shape[1]]
-    floors = sorted(set(f for f in floors if f <= lists.items.shape[1]))
-    masks = [strict | (lists.valid & (rank < f)) for f in floors]
-    totals = np.zeros(len(masks))
-    n = 0
-    catalog = len(lists.items)
-    for user in users:
-        known = user.known('validation')
-        seeds = anchors_for(user, known, anchor_limit, seed)
-        truth = {k for k, v in user.validation.items() if v == 1 and k not in known}
-        if not len(seeds) or not truth:
-            continue
-        n += 1
-        ids = lists.items[seeds]
-        seen = np.zeros(catalog, bool)
-        seen[list(known)] = True
-        fresh = ~seen[ids]
-        raw = lists.raw[seeds]
-        for j, mask in enumerate(masks):
-            use = fresh & mask[seeds]
-            candidates, inverse = np.unique(ids[use], return_inverse=True)
-            best = np.full(len(candidates), -np.inf)
-            np.maximum.at(best, inverse, raw[use])
-            top = top_order(candidates, best, limit)
-            totals[j] += len(truth.intersection(top)) / len(truth)
-    recall = totals / n
-    selected = int(np.flatnonzero(recall >= .90 * recall[-1])[0])
-    rows = []
-    for floor, mask, score in zip(floors, masks, recall):
-        pairs = mask & audit
-        rows.append((floor, mask.sum(axis=1).mean(), lists.teacher[pairs].mean(), score))
-    report = pd.DataFrame(rows, columns=['Минимум на опору', 'Средняя длина',
-                          'Доля связанных на контроле', f'Recall@{limit}']).set_index('Минимум на опору')
-    return masks[selected], floors[selected], report

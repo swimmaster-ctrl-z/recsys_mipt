@@ -1,11 +1,9 @@
 import csv
 import gzip
-import hashlib
-import heapq
 import json
-import shutil
 import sys
 import tarfile
+import zlib
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,82 +15,92 @@ SEED = 42
 csv.field_size_limit(sys.maxsize)
 
 
-def unpack(directory):
-    directory = Path(directory)
-    required = {'user_ratings.gz', 'item_meta.gz'}
-    missing = {name for name in required if not (directory / name).is_file()}
+def ensure_unpacked(data_dir):
+    data_dir = Path(data_dir)
+    needed = {'user_ratings.gz', 'item_meta.gz'}
+    missing = {name for name in needed if not (data_dir / name).is_file()}
     if not missing:
         return
-    with tarfile.open(directory / 'zen_dataset.tar.gz', 'r|gz') as archive:
-        for member in archive:
-            name = Path(member.name).name
-            if name in missing and member.isfile():
-                destination = directory / name
-                partial = destination.with_suffix('.part')
-                with archive.extractfile(member) as source, partial.open('wb') as output:
-                    shutil.copyfileobj(source, output, length=1024 * 1024)
-                partial.replace(destination)
-                missing.remove(name)
-    if missing:
-        raise ValueError(f'В архиве отсутствуют {missing}')
+
+    archive_path = data_dir / 'zen_dataset.tar.gz'
+    if not archive_path.is_file():
+        raise FileNotFoundError(f'Не найден архив {archive_path}. Скачайте его по инструкции из DATA.md.')
+
+    with tarfile.open(archive_path, 'r:gz') as tar:
+        for member in tar:
+            fname = Path(member.name).name
+            if fname in missing and member.isfile():
+                src = tar.extractfile(member)
+                with open(data_dir / fname, 'wb') as dst:
+                    dst.write(src.read())
+                missing.remove(fname)
 
 
-def user_seed(uid, seed):
-    data = f'{seed}/{uid}'.encode()
-    return int.from_bytes(hashlib.blake2b(data, digest_size=8).digest(), 'big')
+def _parse_ratings(raw_str):
+    # В файле словари записаны в стиле Python с одинарными кавычками
+    return json.loads(raw_str.replace("'", '"'))
 
 
-def ratings(text):
-    # В CSV числовые ID записаны в одинарных кавычках.
-    values = json.loads(text.replace("'", '"'))
-    if any(v not in (0, 1) for v in values.values()):
-        raise ValueError('Неизвестная оценка')
-    return values
+def _user_rng(uid, seed):
+    s = zlib.crc32(f'{seed}:{uid}'.encode()) & 0xFFFFFFFF
+    return np.random.default_rng(s)
 
 
-def inventory(row_name, users, items, train_n, test_n):
-    return {'Этап': row_name, 'Пользователи': users, 'Объекты': items,
-            'Train': train_n, 'Test': test_n, 'Взаимодействия': train_n + test_n}
+def make_stats_row(stage_name, n_users, n_items, n_train, n_test):
+    return {
+        'Этап': stage_name,
+        'Пользователи': n_users,
+        'Объекты': n_items,
+        'Train': n_train,
+        'Test': n_test,
+        'Всего взаимодействий': n_train + n_test,
+    }
 
 
-def read_sample(directory, n_users, seed=SEED):
-    unpack(directory)
-    heap = []
-    objects = set()
-    n_train = n_test = n_all = n_eligible = 0
-    with gzip.open(Path(directory) / 'user_ratings.gz', 'rt', encoding='utf-8') as file:
-        for row in csv.DictReader(file):
-            uid = row['userId']
-            train = ratings(row['trainRatings'])
-            test = ratings(row['testRatings'])
+def load_sample(data_dir, n_users=6000, min_train=30, min_likes=4, seed=SEED):
+    ensure_unpacked(data_dir)
+    eligible = []
+    all_items = set()
+    n_all = n_train_all = n_test_all = 0
+
+    with gzip.open(Path(data_dir) / 'user_ratings.gz', 'rt', encoding='utf-8') as f:
+        for row in csv.DictReader(f):
+            tr = _parse_ratings(row['trainRatings'])
+            te = _parse_ratings(row['testRatings'])
             n_all += 1
-            objects.update(train)
-            objects.update(test)
-            n_train += len(train)
-            n_test += len(test)
-            if len(train) < 30 or sum(train.values()) < 4:
-                continue
-            n_eligible += 1
-            priority = user_seed(uid, seed)
-            if len(heap) < n_users or priority < -heap[0][0]:
-                entry = (-priority, uid, row['trainRatings'], row['testRatings'])
-                if len(heap) < n_users:
-                    heapq.heappush(heap, entry)
-                else:
-                    heapq.heapreplace(heap, entry)
-    sample = [(uid, ratings(a), ratings(b)) for _, uid, a, b in sorted(heap, reverse=True)]
-    sampled_items = set()
-    for _, a, b in sample:
-        sampled_items.update(a)
-        sampled_items.update(b)
-    rows = [inventory('Исходные данные', n_all, len(objects), n_train, n_test),
-            inventory('Подвыборка', len(sample), len(sampled_items),
-                      sum(len(a) for _, a, _ in sample), sum(len(b) for _, _, b in sample))]
-    return sample, rows, n_eligible
+            n_train_all += len(tr)
+            n_test_all += len(te)
+            all_items.update(tr.keys())
+            all_items.update(te.keys())
+
+            if len(tr) >= min_train and sum(tr.values()) >= min_likes:
+                eligible.append((row['userId'], tr, te))
+
+    eligible.sort(key=lambda x: x[0])
+    rng = np.random.default_rng(seed)
+    idx = np.sort(rng.choice(len(eligible), size=min(n_users, len(eligible)), replace=False))
+    sample = [eligible[i] for i in idx]
+
+    sample_items = set()
+    for _, tr, te in sample:
+        sample_items.update(tr.keys())
+        sample_items.update(te.keys())
+
+    stats = [
+        make_stats_row('Исходные данные', n_all, len(all_items), n_train_all, n_test_all),
+        make_stats_row(
+            'Подвыборка пользователей',
+            len(sample),
+            len(sample_items),
+            sum(len(tr) for _, tr, _ in sample),
+            sum(len(te) for _, _, te in sample),
+        ),
+    ]
+    return sample, stats, len(eligible)
 
 
 @dataclass
-class User:
+class UserSplit:
     uid: str
     history: dict
     attraction: dict
@@ -100,61 +108,82 @@ class User:
     validation: dict
     test: dict
 
-    def known(self, stage):
-        stages = [self.history, self.attraction, self.ranking, self.validation]
-        count = {'attraction': 1, 'ranking': 2, 'validation': 3, 'test': 4}[stage]
-        return {key: value for part in stages[:count] for key, value in part.items()}
+    def known_before(self, stage):
+        parts = [self.history, self.attraction, self.ranking, self.validation]
+        limit = {'attraction': 1, 'ranking': 2, 'validation': 3, 'test': 4}[stage]
+        merged = {}
+        for part in parts[:limit]:
+            merged.update(part)
+        return merged
 
 
-def split_users(sample, seed=SEED):
+def split_interactions(sample, seed=SEED):
     users = []
-    for uid, train, test in sample:
-        keys = sorted(train)
-        rng = np.random.default_rng(user_seed(uid, seed + 1))
-        rng.shuffle(keys)
+    for uid, tr, te in sample:
+        keys = sorted(tr.keys())
+        _user_rng(uid, seed).shuffle(keys)
         n = len(keys)
-        boundaries = (0, int(.55*n), int(.75*n), int(.90*n), n)
-        parts = [{k: train[k] for k in keys[a:b]} for a, b in zip(boundaries, boundaries[1:])]
-        users.append(User(uid, *parts, test))
+        b1, b2, b3 = int(0.55 * n), int(0.75 * n), int(0.90 * n)
+        users.append(
+            UserSplit(
+                uid=uid,
+                history={k: tr[k] for k in keys[:b1]},
+                attraction={k: tr[k] for k in keys[b1:b2]},
+                ranking={k: tr[k] for k in keys[b2:b3]},
+                validation={k: tr[k] for k in keys[b3:]},
+                test=te,
+            )
+        )
     return users
 
 
-def candidate_catalog(users, limit):
-    exposures, likes = Counter(), Counter()
-    for user in users:
-        exposures.update(user.history.keys())
-        likes.update(k for k, v in user.history.items() if v == 1)
-    return sorted(likes, key=lambda k: (-exposures[k], k))[:limit]
+def build_catalog(data_dir, raw_users, min_history_likes=3):
+    hist_likes = Counter()
+    for u in raw_users:
+        hist_likes.update(k for k, v in u.history.items() if v == 1)
 
-
-def encode_users(users, ids):
-    index = {item: i for i, item in enumerate(ids)}
-    def encode(part):
-        return {index[k]: v for k, v in part.items() if k in index}
-    return [User(u.uid, *(encode(part) for part in
-                 [u.history, u.attraction, u.ranking, u.validation, u.test])) for u in users]
-
-
-def rating_frame(users):
-    stages = ['history', 'attraction', 'ranking', 'validation']
-    counts = {stage: Counter(v for u in users for v in getattr(u, stage).values())
-              for stage in stages}
-    return pd.DataFrame(counts).T.rename(columns={0: 'Оценка 0', 1: 'Оценка 1'}).fillna(0)
-
-
-def load_meta(directory, shortlist):
-    wanted = set(shortlist)
+    wanted = {item_id for item_id, cnt in hist_likes.items() if cnt >= min_history_likes}
     records = {}
-    with gzip.open(Path(directory) / 'item_meta.gz', 'rt', encoding='utf-8') as file:
-        for row in csv.DictReader(file):
-            item = row['itemId']
-            if item not in wanted or item in records:
+    with gzip.open(Path(data_dir) / 'item_meta.gz', 'rt', encoding='utf-8') as f:
+        for row in csv.DictReader(f):
+            iid = row['itemId']
+            if iid not in wanted or iid in records:
                 continue
             title = ' '.join(row['title'].split())
-            lead = ' '.join(row['content'][:1600].split())[:650]
-            text = ' '.join([title, title, lead]).strip()
-            if text and any(ch.isalpha() for ch in text):
-                records[item] = (title or lead[:100], text)
-    order = [k for k in shortlist if k in records]
-    return pd.DataFrame([records[k] for k in order], index=pd.Index(order, name='itemId'),
-                        columns=['title', 'text'])
+            lead = ' '.join(row['content'][:1600].split())[:800]
+            if title:
+                records[iid] = (title, lead)
+
+    # Сортируем по itemId, чтобы индекс никак не зависел от популярности
+    ordered_ids = sorted(records.keys())
+    rows = [(records[k][0], records[k][1], f'{records[k][0]}. {records[k][1]}'.strip()) for k in ordered_ids]
+    meta = pd.DataFrame(rows, index=pd.Index(ordered_ids, name='itemId'), columns=['title', 'lead', 'text'])
+    return meta
+
+
+def encode_users(raw_users, item_ids):
+    item_to_idx = {iid: i for i, iid in enumerate(item_ids)}
+
+    def _encode(d):
+        return {item_to_idx[k]: v for k, v in d.items() if k in item_to_idx}
+
+    return [
+        UserSplit(
+            uid=u.uid,
+            history=_encode(u.history),
+            attraction=_encode(u.attraction),
+            ranking=_encode(u.ranking),
+            validation=_encode(u.validation),
+            test=_encode(u.test),
+        )
+        for u in raw_users
+    ]
+
+
+def stage_rating_table(users):
+    stages = ['history', 'attraction', 'ranking', 'validation']
+    rows = []
+    for st in stages:
+        cnt = Counter(v for u in users for v in getattr(u, st).values())
+        rows.append((st, int(cnt[0]), int(cnt[1]), cnt[1] / max(1, cnt[0] + cnt[1])))
+    return pd.DataFrame(rows, columns=['Этап', 'Оценка 0', 'Оценка 1', 'Доля лайков']).set_index('Этап')

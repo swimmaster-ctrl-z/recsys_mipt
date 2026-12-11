@@ -3,6 +3,7 @@ data/
 __pycache__/
 .ipynb_checkpoints/
 .cache/
+catboost_info/
 .DS_Store
 *.py[cod]
 *.gz
